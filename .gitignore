@@ -1,0 +1,18 @@
+# Xcode & Build Outputs
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+build_derived/
+Payload/
+dist/*.ipa
+dist/*.zip
+
+# Downloaded / Compiled Frameworks
+Frameworks/
+Sources/Bridge/include/
+
+# OS files
+.DS_Store
+Thumbs.db

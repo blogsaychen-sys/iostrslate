@@ -1,0 +1,9 @@
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.swift text eol=lf
+*.h text eol=lf
+*.mm text eol=lf
+*.plist text eol=lf
+*.zip binary
+*.png binary
