@@ -81,9 +81,39 @@ final class TranslationViewModel: ObservableObject {
 
     private let segmenter = IosMicSegmenter()
     private let pipelineQueue = DispatchQueue(label: "com.wintoolbox.translator.ios.pipeline", qos: .userInitiated)
-    private let cancelLock = NSLock()
-    private var cancelCurrentTranslationFlag = false
-    private var queuedSegmentsCount = 0
+    private final class PipelineSyncState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var queuedCount = 0
+
+        func setCancelled(_ val: Bool) {
+            lock.lock()
+            cancelled = val
+            lock.unlock()
+        }
+
+        func isCancelled() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func tryAcquireSlot(limit: Int = 3) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if queuedCount >= limit { return false }
+            queuedCount += 1
+            return true
+        }
+
+        func releaseSlot() {
+            lock.lock()
+            queuedCount = max(0, queuedCount - 1)
+            lock.unlock()
+        }
+    }
+
+    private let syncState = PipelineSyncState()
 
     private var memoryTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
@@ -277,25 +307,18 @@ final class TranslationViewModel: ObservableObject {
         isPartnerTurn: Bool,
         speakerLabel: String
     ) {
-        cancelLock.lock()
-        if queuedSegmentsCount >= 3 {
-            cancelLock.unlock()
+        guard syncState.tryAcquireSlot(limit: 3) else {
             return
         }
-        queuedSegmentsCount += 1
-        cancelLock.unlock()
 
         let ttsEnabledSnapshot = femaleTtsEnabled
         let voiceIdSnapshot = femaleVoiceId
         let speedSnapshot = femaleTtsSpeed
+        let syncRef = syncState
 
         pipelineQueue.async { [weak self] in
             defer {
-                if let self = self {
-                    self.cancelLock.lock()
-                    self.queuedSegmentsCount = max(0, self.queuedSegmentsCount - 1)
-                    self.cancelLock.unlock()
-                }
+                syncRef.releaseSlot()
             }
             guard let self = self else { return }
 
@@ -321,12 +344,12 @@ final class TranslationViewModel: ObservableObject {
                 self.isPartnerTurnLive = isPartnerTurn
             }
 
-            self.setCancelled(false)
+            syncRef.setCancelled(false)
             do {
                 let translated = try OfflineTranslationService.translateOffline(
                     sourceText: srcText,
                     targetMode: targetMode,
-                    isCancelled: { [weak self] in self?.isCancelled() ?? true },
+                    isCancelled: { syncRef.isCancelled() },
                     onPartial: { [weak self] partial in
                         DispatchQueue.main.async {
                             guard let self = self else { return }
@@ -588,15 +611,11 @@ final class TranslationViewModel: ObservableObject {
         }
     }
 
-    private func setCancelled(_ val: Bool) {
-        cancelLock.lock()
-        cancelCurrentTranslationFlag = val
-        cancelLock.unlock()
+    nonisolated private func setCancelled(_ val: Bool) {
+        syncState.setCancelled(val)
     }
 
-    private func isCancelled() -> Bool {
-        cancelLock.lock()
-        defer { cancelLock.unlock() }
-        return cancelCurrentTranslationFlag
+    nonisolated private func isCancelled() -> Bool {
+        syncState.isCancelled()
     }
 }

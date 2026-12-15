@@ -171,11 +171,9 @@ enum OfflineTranslationService {
             if sb.isCancelled() {
                 return false
             }
-            if let partialPtr = partialPtr {
-                let cleaned = OfflineTranslationService.cleanTranslationOutput(String(cString: partialPtr))
-                if !cleaned.isEmpty && !(cleaned.count >= 6 && OfflineTranslationService.isWrongTargetScript(output: cleaned, targetCode: sb.targetCode)) {
-                    sb.onPartial(cleaned)
-                }
+            let cleaned = OfflineTranslationService.cleanTranslationOutput(String(cString: partialPtr))
+            if !cleaned.isEmpty && !(cleaned.count >= 6 && OfflineTranslationService.isWrongTargetScript(output: cleaned, targetCode: sb.targetCode)) {
+                sb.onPartial(cleaned)
             }
             return true
         }

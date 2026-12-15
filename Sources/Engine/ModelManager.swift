@@ -285,7 +285,7 @@ final class ModelManager {
             let cCallback: ot_zip_progress_cb = { cur, total, namePtr, userData in
                 guard let userData = userData else { return }
                 let cbBox = Unmanaged<ZipCallbackBox>.fromOpaque(userData).takeUnretainedValue()
-                let entryName = namePtr != nil ? String(cString: namePtr!) : ""
+                let entryName = String(cString: namePtr)
                 let shortName = (entryName as NSString).lastPathComponent
                 cbBox.onProgress(Int(cur), Int(total), shortName)
             }
