@@ -2,7 +2,7 @@ name: OfflineTranslator
 options:
   bundleIdPrefix: com.wintoolbox
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "16.4"
   xcodeVersion: "15.0"
   createIntermediateGroups: true
 
@@ -18,13 +18,13 @@ settings:
     SWIFT_VERSION: "5.9"
     CLANG_CXX_LANGUAGE_STANDARD: "c++17"
     CLANG_CXX_LIBRARY: "libc++"
-    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.4"
 
 targets:
   OfflineTranslator:
     type: application
     platform: iOS
-    deploymentTarget: "15.0"
+    deploymentTarget: "16.4"
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
@@ -43,9 +43,8 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - "$(PROJECT_DIR)/Sources/Bridge/include"
-          - "$(PROJECT_DIR)/Frameworks/llama.xcframework/ios-arm64/Headers"
           - "$(PROJECT_DIR)/Frameworks/llama.xcframework/ios-arm64/llama.framework/Headers"
-          - "$(PROJECT_DIR)/Frameworks/sherpa-onnx.xcframework/ios-arm64/Headers"
+          - "$(PROJECT_DIR)/Frameworks/sherpa-onnx.xcframework/ios-arm64/SherpaOnnxC.framework/Headers"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
@@ -57,7 +56,8 @@ targets:
           - "-liconv"
     dependencies:
       - framework: Frameworks/llama.xcframework
-        embed: false
+        embed: true
+        codeSign: false
       - framework: Frameworks/sherpa-onnx.xcframework
         embed: false
       - framework: Frameworks/onnxruntime.xcframework

@@ -12,26 +12,37 @@ permissions:
 
 jobs:
   build-ipa:
-    name: Build Unsigned iOS IPA (arm64 / iOS 15+)
+    name: Build Unsigned iOS IPA (arm64 / iOS 16.4+)
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache prebuilt iOS static XCFrameworks
+      - name: Cache prebuilt iOS XCFrameworks
         uses: actions/cache@v4
         with:
           path: |
             Frameworks
             Sources/Bridge/include
-          key: ios-xcframeworks-sherpa2.0.4-llama-static-v1
+          key: ios-prebuilt-xcframeworks-sherpa2.0.4-llama-b13304-v2
 
       - name: Build OfflineTranslator IPA
         run: |
           chmod +x scripts/build_on_macos.sh
           ./scripts/build_on_macos.sh
+
+      - name: Upload Diagnostic Log on Failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f dist/build_ipa.log ]; then
+            tail -n 250 dist/build_ipa.log > dist/build_error_tail.txt
+            gh release delete "ios-build-log" --yes --cleanup-tag || true
+            gh release create "ios-build-log" dist/build_error_tail.txt --title "Build Diagnostic Log" --notes "Diagnostic tail" || true
+          fi
 
       - name: Upload IPA to Actions Artifacts
         uses: actions/upload-artifact@v4

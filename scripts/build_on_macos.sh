@@ -4,93 +4,81 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-echo "=========================================================="
-echo "  OfflineTranslator iOS arm64 (iOS 15.0+) 原生打包流水线"
-echo "=========================================================="
-
 mkdir -p "$PROJECT_DIR/Frameworks"
 mkdir -p "$PROJECT_DIR/Sources/Bridge/include/sherpa-onnx/c-api"
 mkdir -p "$PROJECT_DIR/dist"
 
-# 1. 构建或复用 sherpa-onnx v2.0.4 静态 XCFramework
-if [ ! -d "$PROJECT_DIR/Frameworks/sherpa-onnx.xcframework" ] || [ ! -d "$PROJECT_DIR/Frameworks/onnxruntime.xcframework" ]; then
-    echo "[1/4] 正在编译 sherpa-onnx v2.0.4 iOS 静态框架..."
-    rm -rf /tmp/sherpa-onnx-ios
-    git clone --depth 1 --branch v2.0.4 https://github.com/k2-fsa/sherpa-onnx.git /tmp/sherpa-onnx-ios
-    pushd /tmp/sherpa-onnx-ios >/dev/null
-    ./build-ios.sh
-    rm -rf "$PROJECT_DIR/Frameworks/sherpa-onnx.xcframework" "$PROJECT_DIR/Frameworks/onnxruntime.xcframework"
-    cp -R build-ios/sherpa-onnx.xcframework "$PROJECT_DIR/Frameworks/"
-    ORT_PATH="$(find build-ios -name "onnxruntime.xcframework" -type d | head -n 1)"
-    if [ -z "$ORT_PATH" ]; then
-        echo "❌ 未找到 onnxruntime.xcframework"
-        exit 1
-    fi
-    cp -R "$ORT_PATH" "$PROJECT_DIR/Frameworks/"
-    cp sherpa-onnx/c-api/c-api.h "$PROJECT_DIR/Sources/Bridge/include/sherpa-onnx/c-api/c-api.h"
-    popd >/dev/null
-else
-    echo "[1/4] 命中缓存：复用已编译的 sherpa-onnx & onnxruntime XCFramework"
+LOG_FILE="$PROJECT_DIR/dist/build_ipa.log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+echo "=========================================================="
+echo "  OfflineTranslator iOS arm64 极速预编译框架组装打包流水线"
+echo "=========================================================="
+
+# 1. 下载官方预编译 sherpa-onnx v2.0.4 + onnxruntime v1.28.2 iOS 静态 XCFramework (免 25 分钟 C++ 编译)
+if [ ! -d "$PROJECT_DIR/Frameworks/sherpa-onnx.xcframework" ]; then
+    echo "[1/4] 正在拉取官方预编译 sherpa-onnx v2.0.4 iOS 静态框架..."
+    rm -rf /tmp/sherpa_xcf
+    mkdir -p /tmp/sherpa_xcf
+    curl -fL --retry 3 -o /tmp/sherpa_xcf/sherpa.zip \
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/xcframework/sherpa-onnx-v2.0.4-ios-static.xcframework.zip"
+    unzip -q /tmp/sherpa_xcf/sherpa.zip -d /tmp/sherpa_xcf
+    FOUND_SHERPA="$(find /tmp/sherpa_xcf -name "sherpa-onnx.xcframework" -type d | head -n 1)"
+    cp -R "$FOUND_SHERPA" "$PROJECT_DIR/Frameworks/sherpa-onnx.xcframework"
 fi
 
-# 2. 构建或复用 llama.cpp iOS 15.0 arm64 纯静态 XCFramework (内嵌 Metal Shader)
+if [ ! -d "$PROJECT_DIR/Frameworks/onnxruntime.xcframework" ]; then
+    echo "[1.5/4] 正在拉取官方预编译 onnxruntime 1.28.2 iOS 静态框架..."
+    rm -rf /tmp/ort_xcf
+    mkdir -p /tmp/ort_xcf
+    curl -fL --retry 3 -o /tmp/ort_xcf/ort.zip \
+        "https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.28.2/onnxruntime-ios-static-xcframework-1.28.2.xcframework.zip"
+    unzip -q /tmp/ort_xcf/ort.zip -d /tmp/ort_xcf
+    FOUND_ORT="$(find /tmp/ort_xcf -name "onnxruntime.xcframework" -type d | head -n 1)"
+    cp -R "$FOUND_ORT" "$PROJECT_DIR/Frameworks/onnxruntime.xcframework"
+fi
+
+# 2. 下载官方预编译 llama.cpp b13304 Apple XCFramework (含 Metal 内嵌加速)
 if [ ! -d "$PROJECT_DIR/Frameworks/llama.xcframework" ]; then
-    echo "[2/4] 正在编译 llama.cpp iOS 15.0 arm64 静态框架 (Metal Embedded + Accelerate)..."
-    rm -rf /tmp/llama-cpp-ios
-    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama-cpp-ios
-    pushd /tmp/llama-cpp-ios >/dev/null
+    echo "[2/4] 正在拉取官方预编译 llama.cpp b13304 iOS 框架..."
+    rm -rf /tmp/llama_xcf
+    mkdir -p /tmp/llama_xcf
+    curl -fL --retry 3 -o /tmp/llama_xcf/llama.zip \
+        "https://github.com/ggml-org/llama.cpp/releases/download/b13304/llama-b13304-xcframework.zip"
+    unzip -q /tmp/llama_xcf/llama.zip -d /tmp/llama_xcf
+    FOUND_LLAMA="$(find /tmp/llama_xcf -name "llama.xcframework" -type d | head -n 1)"
+    cp -R "$FOUND_LLAMA" "$PROJECT_DIR/Frameworks/llama.xcframework"
+fi
 
-    cmake -B build-ios-arm64 \
-        -DCMAKE_SYSTEM_NAME=iOS \
-        -DCMAKE_OSX_ARCHITECTURES=arm64 \
-        -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_SHARED_LIBS=OFF \
-        -DLLAMA_BUILD_TESTS=OFF \
-        -DLLAMA_BUILD_EXAMPLES=OFF \
-        -DLLAMA_BUILD_TOOLS=OFF \
-        -DLLAMA_BUILD_SERVER=OFF \
-        -DLLAMA_CURL=OFF \
-        -DGGML_OPENMP=OFF \
-        -DGGML_ACCELERATE=ON \
-        -DGGML_METAL=ON \
-        -DGGML_METAL_EMBED_LIBRARY=ON
-
-    cmake --build build-ios-arm64 --config Release -j "$(sysctl -n hw.ncpu)"
-
-    STATIC_LIBS=()
-    while IFS= read -r lib; do
-        STATIC_LIBS+=("$lib")
-    done < <(find build-ios-arm64 -name "*.a" -not -path "*/CMakeFiles/*" -type f)
-
-    if [ "${#STATIC_LIBS[@]}" -eq 0 ]; then
-        echo "❌ 未找到编译生成的 llama 静态库"
-        exit 1
-    fi
-
-    libtool -static -o build-ios-arm64/libllama_merged.a "${STATIC_LIBS[@]}"
-
-    mkdir -p build-ios-arm64/merged_headers
-    cp -R include/* build-ios-arm64/merged_headers/
-    cp -R ggml/include/* build-ios-arm64/merged_headers/
-
-    rm -rf "$PROJECT_DIR/Frameworks/llama.xcframework"
-    xcodebuild -create-xcframework \
-        -library build-ios-arm64/libllama_merged.a \
-        -headers build-ios-arm64/merged_headers \
-        -output "$PROJECT_DIR/Frameworks/llama.xcframework"
-    popd >/dev/null
+# 同步拷贝 C API 头文件至固定 include 目录，确保头文件搜索 100% 命中
+CAPI_HDR="$(find "$PROJECT_DIR/Frameworks/sherpa-onnx.xcframework" -name "c-api.h" -type f | head -n 1)"
+if [ -n "$CAPI_HDR" ]; then
+    cp "$CAPI_HDR" "$PROJECT_DIR/Sources/Bridge/include/sherpa-onnx/c-api/c-api.h"
 else
-    echo "[2/4] 命中缓存：复用已编译的 llama.xcframework"
+    curl -fsSL "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.4/sherpa-onnx/c-api/c-api.h" \
+        -o "$PROJECT_DIR/Sources/Bridge/include/sherpa-onnx/c-api/c-api.h"
 fi
 
-# 3. 生成 Xcode 工程并编译真机 arm64 Release 应用
+LLAMA_HDR_DIR="$(find "$PROJECT_DIR/Frameworks/llama.xcframework/ios-arm64" -name "Headers" -type d | head -n 1)"
+if [ -n "$LLAMA_HDR_DIR" ]; then
+    cp -R "$LLAMA_HDR_DIR"/* "$PROJECT_DIR/Sources/Bridge/include/"
+fi
+
+# 3. 极速安装预编译 XcodeGen 并编译真机 arm64 Release 应用
 echo "[3/4] 正在生成 Xcode 工程并编译 OfflineTranslator.app..."
-if ! command -v xcodegen >/dev/null 2>&1; then
-    brew install xcodegen
+if command -v xcodegen >/dev/null 2>&1; then
+    XCODEGEN_BIN="xcodegen"
+else
+    rm -rf /tmp/xcodegen_bin
+    mkdir -p /tmp/xcodegen_bin
+    curl -fL --retry 3 -o /tmp/xcodegen_bin/xcodegen.zip \
+        "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
+    unzip -q /tmp/xcodegen_bin/xcodegen.zip -d /tmp/xcodegen_bin
+    XCODEGEN_BIN="$(find /tmp/xcodegen_bin -name "xcodegen" -type f | head -n 1)"
+    chmod +x "$XCODEGEN_BIN"
 fi
 
-xcodegen generate
+"$XCODEGEN_BIN" generate
 
 rm -rf "$PROJECT_DIR/build_derived"
 xcodebuild \
@@ -119,9 +107,12 @@ rm -rf "$PROJECT_DIR/Payload"
 mkdir -p "$PROJECT_DIR/Payload"
 cp -R "$APP_PATH" "$PROJECT_DIR/Payload/OfflineTranslator.app"
 
-# 确保应用内不残留任何未签名的静态库目录，执行规范 Ad-Hoc 槽位初始化便于 Sideloadly 重签
-rm -rf "$PROJECT_DIR/Payload/OfflineTranslator.app/Frameworks"
-codesign --force --deep --sign - "$PROJECT_DIR/Payload/OfflineTranslator.app" || true
+# 移除嵌入框架中可能多余的 _CodeSignature 以供 Sideloadly 干净重签
+find "$PROJECT_DIR/Payload/OfflineTranslator.app" -name "_CodeSignature" -type d -exec rm -rf {} + || true
+if [ -d "$PROJECT_DIR/Payload/OfflineTranslator.app/Frameworks/llama.framework" ]; then
+    codesign --force --sign - "$PROJECT_DIR/Payload/OfflineTranslator.app/Frameworks/llama.framework" || true
+fi
+codesign --force --sign - "$PROJECT_DIR/Payload/OfflineTranslator.app" || true
 
 IPA_OUT="$PROJECT_DIR/dist/OfflineTranslator-ios-arm64.ipa"
 rm -f "$IPA_OUT"
