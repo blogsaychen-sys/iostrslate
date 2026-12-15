@@ -247,6 +247,95 @@ final class ModelManager {
         }
     }
 
+    /// 支持从系统「文件」App 导入已解压的模型文件夹（递归拷入 Documents/models）
+    func importFolderPackageAsync(
+        folderURL: URL,
+        onProgress: @escaping (Int, Int, String) -> Void,
+        onCompleted: @escaping (Bool, String) -> Void
+    ) {
+        lock.lock()
+        if isBusyFlag {
+            lock.unlock()
+            onCompleted(false, "当前已有模型导入任务正在运行")
+            return
+        }
+        isBusyFlag = true
+        lock.unlock()
+
+        let dstRoot = primaryModelsURL
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = folderURL.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    folderURL.stopAccessingSecurityScopedResource()
+                }
+                self.lock.lock()
+                self.isBusyFlag = false
+                self.lock.unlock()
+            }
+
+            ot_release_all_engines()
+            let fm = FileManager.default
+            var allFiles: [URL] = []
+            if let enumerator = fm.enumerator(at: folderURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+                for case let fileURL as URL in enumerator {
+                    if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                        allFiles.append(fileURL)
+                    }
+                }
+            }
+
+            guard !allFiles.isEmpty else {
+                DispatchQueue.main.async {
+                    onCompleted(false, "所选文件夹为空，请选择包含离线模型的文件夹或 ZIP 压缩包。")
+                }
+                return
+            }
+
+            let basePath = folderURL.standardizedFileURL.path
+            let total = allFiles.count
+
+            for (idx, srcFile) in allFiles.enumerated() {
+                let fullPath = srcFile.standardizedFileURL.path
+                var rel = fullPath.hasPrefix(basePath) ? String(fullPath.dropFirst(basePath.count)) : srcFile.lastPathComponent
+                while rel.hasPrefix("/") { rel.removeFirst() }
+                if rel.hasPrefix("models/") {
+                    rel = String(rel.dropFirst("models/".count))
+                }
+                if rel.isEmpty { continue }
+
+                DispatchQueue.main.async {
+                    onProgress(idx + 1, total, srcFile.lastPathComponent)
+                }
+
+                let dstFile = dstRoot.appendingPathComponent(rel)
+                let parent = dstFile.deletingLastPathComponent()
+                if !fm.fileExists(atPath: parent.path) {
+                    try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                }
+                let srcSize = self.fileSize(srcFile)
+                if srcSize > 0 && self.fileSize(dstFile) == srcSize {
+                    continue
+                }
+                if fm.fileExists(atPath: dstFile.path) {
+                    try? fm.removeItem(at: dstFile)
+                }
+                try? fm.copyItem(at: srcFile, to: dstFile)
+            }
+
+            self.ensureBuiltInSupportExtracted()
+            let st = self.inspectModels()
+            DispatchQueue.main.async {
+                if st.isCoreReady {
+                    onCompleted(true, "✅ 模型文件夹导入完成！五大离线组件已就绪，可开启飞行模式使用。")
+                } else {
+                    onCompleted(false, "文件夹已导入，但未识别出完整模型（请确保选中顶层 OfflineTranslatorModels 文件夹或 ZIP 包）。")
+                }
+            }
+        }
+    }
+
     /// 64KB 恒定低内存流式解压模型 ZIP 包（支持 USB 文件共享拖入或系统「文件」App 选入）
     func importZipPackageAsync(
         zipURL: URL,

@@ -190,9 +190,17 @@ struct LiveSimultaneousView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("离线实时同传")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
+                    HStack(spacing: 6) {
+                        Text("离线实时同传")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("v2.0")
+                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(AppTheme.primaryAccent))
+                    }
                     Text(vm.statusBannerText)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.white.opacity(0.68))
@@ -852,11 +860,11 @@ struct TextAndModelsView: View {
         }
         .fileImporter(
             isPresented: $showZipFilePicker,
-            allowedContentTypes: [UTType.zip],
+            allowedContentTypes: [UTType.zip, UTType.folder],
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let first = urls.first {
-                vm.importZipFromURL(first, deleteAfterSuccess: false)
+                vm.importArchiveOrFolderFromURL(first)
             }
         }
     }
@@ -1083,7 +1091,7 @@ struct TextAndModelsView: View {
                     Button(action: { showZipFilePicker = true }) {
                         HStack {
                             Image(systemName: "folder.fill.badge.plus")
-                            Text("从 iPhone「文件」App 选择模型 ZIP 包导入")
+                            Text("从「文件」App 导入模型 (支持 ZIP 或解压文件夹)")
                                 .font(.system(size: 13.5, weight: .semibold))
                         }
                         .foregroundColor(.white)

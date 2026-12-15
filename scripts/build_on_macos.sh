@@ -101,6 +101,11 @@ if [ ! -d "$APP_PATH" ]; then
     exit 1
 fi
 
+echo "🔍 正在严格校验 Info.plist 关键权限与全面屏配置..."
+/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP_PATH/Info.plist"
+/usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "$APP_PATH/Info.plist"
+/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist"
+
 # 4. 封装供 Sideloadly / AltStore 自签使用的标准 .ipa 安装包
 echo "[4/4] 正在封装 OfflineTranslator-ios-arm64.ipa..."
 rm -rf "$PROJECT_DIR/Payload"

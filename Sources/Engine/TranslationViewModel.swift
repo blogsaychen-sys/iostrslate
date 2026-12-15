@@ -519,6 +519,40 @@ final class TranslationViewModel: ObservableObject {
         importZipFromURL(URL(fileURLWithPath: zipPath), deleteAfterSuccess: true)
     }
 
+    func importArchiveOrFolderFromURL(_ url: URL) {
+        var isDir: ObjCBool = false
+        let scoped = url.startAccessingSecurityScopedResource()
+        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        if scoped { url.stopAccessingSecurityScopedResource() }
+
+        if exists && isDir.boolValue {
+            guard !isImportingOrDownloading else { return }
+            stopSession()
+            isImportingOrDownloading = true
+            progressFraction = 0.0
+            progressDetailText = "正在导入已解压的模型文件夹…"
+
+            ModelManager.shared.importFolderPackageAsync(
+                folderURL: url,
+                onProgress: { [weak self] cur, total, name in
+                    guard let self = self else { return }
+                    self.progressFraction = total > 0 ? Double(cur) / Double(total) : 0.0
+                    self.progressDetailText = "正在导入 (\(cur)/\(total)): \(name)"
+                },
+                onCompleted: { [weak self] _, msg in
+                    guard let self = self else { return }
+                    self.isImportingOrDownloading = false
+                    self.progressDetailText = msg
+                    self.refreshModelStatus()
+                    self.refreshMemoryStats()
+                    self.showToast(msg)
+                }
+            )
+        } else {
+            importZipFromURL(url, deleteAfterSuccess: false)
+        }
+    }
+
     func importZipFromURL(_ url: URL, deleteAfterSuccess: Bool) {
         guard !isImportingOrDownloading else { return }
         stopSession()
