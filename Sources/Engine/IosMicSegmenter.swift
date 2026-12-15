@@ -7,8 +7,6 @@ final class IosMicSegmenter {
     private let preRollSamples = 5120   // 320ms 环形预卷
 
     private let stateQueue = DispatchQueue(label: "com.wintoolbox.translator.ios.vad", qos: .userInteractive)
-    private var audioEngine: AVAudioEngine?
-    private var converter: AVAudioConverter?
 
     private var isRunningFlag = false
     private var continuousMode = true
@@ -32,10 +30,10 @@ final class IosMicSegmenter {
     // 85Hz 高通滤波器状态
     private var hpX1: Float = 0, hpX2: Float = 0, hpY1: Float = 0, hpY2: Float = 0
 
-    var onAudioLevel: ((Float, Bool) -> Void)?
-    var onSpeechSegmentReady: (([Float]) -> Void)?
-    var onSingleTurnFinished: (() -> Void)?
-    var onError: ((String) -> Void)?
+    var onAudioLevel: (@MainActor (Float, Bool) -> Void)?
+    var onSpeechSegmentReady: (@MainActor ([Float]) -> Void)?
+    var onSingleTurnFinished: (@MainActor () -> Void)?
+    var onError: (@MainActor (String) -> Void)?
 
     var isRunning: Bool {
         stateQueue.sync { isRunningFlag }
@@ -59,99 +57,58 @@ final class IosMicSegmenter {
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             guard let self = self else { return }
             if !granted {
-                DispatchQueue.main.async {
-                    self.onError?("未获得麦克风权限，请在 iPhone「设置 → 隐私与安全性 → 麦克风」中允许「离线同传」。")
+                Task { @MainActor [weak self] in
+                    self?.onError?("未获得麦克风权限，请在 iPhone「设置 → 隐私与安全性 → 麦克风」中开启本应用。")
                 }
                 return
             }
             self.stateQueue.async {
-                self.startEngineOnQueue(continuous: continuous)
+                self.startAudioQueueOnStateQueue(continuous: continuous)
             }
         }
     }
 
     func stop() {
+        ot_mic_stop()
         stateQueue.sync {
-            stopEngineOnQueue()
+            isRunningFlag = false
+            resetVadState()
         }
     }
 
-    private func startEngineOnQueue(continuous: Bool) {
-        stopEngineOnQueue()
-
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .default,
-                options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
-            )
-            try session.setPreferredIOBufferDuration(0.02)
-            try session.setActive(true, options: [])
-        } catch {
-            DispatchQueue.main.async {
-                self.onError?("初始化音频会话失败：\(error.localizedDescription)")
-            }
-            return
-        }
-
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            DispatchQueue.main.async {
-                self.onError?("无法读取 iPhone 麦克风硬件格式")
-            }
-            return
-        }
-
-        guard let outFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: Self.targetSampleRate,
-            channels: 1,
-            interleaved: false
-        ), let audioConverter = AVAudioConverter(from: hwFormat, to: outFormat) else {
-            DispatchQueue.main.async {
-                self.onError?("创建 16kHz 硬件重采样器失败")
-            }
-            return
-        }
-
+    private func startAudioQueueOnStateQueue(continuous: Bool) {
+        ot_mic_stop()
         resetVadState()
+
         self.continuousMode = continuous
         self.forceFlushTurn = false
-        self.converter = audioConverter
-        self.audioEngine = engine
         self.isRunningFlag = true
 
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-            guard let self = self else { return }
-            self.handleHardwareBuffer(buffer, outFormat: outFormat)
+        let selfRaw = Unmanaged.passUnretained(self).toOpaque()
+        let cCallback: ot_mic_pcm_cb = { samplesPtr, count, userData in
+            guard let userData = userData, count > 0 else { return }
+            let seg = Unmanaged<IosMicSegmenter>.fromOpaque(userData).takeUnretainedValue()
+            let chunk = Array(UnsafeBufferPointer(start: samplesPtr, count: Int(count)))
+            seg.enqueueHardwareSamples16k(chunk)
         }
 
-        do {
-            engine.prepare()
-            try engine.start()
-        } catch {
-            stopEngineOnQueue()
-            DispatchQueue.main.async {
-                self.onError?("启动麦克风采集失败：\(error.localizedDescription)")
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let ok = ot_mic_start(cCallback, selfRaw, &errBuf, errBuf.count)
+        if !ok {
+            self.isRunningFlag = false
+            let errMsg = String(cString: errBuf)
+            Task { @MainActor [weak self] in
+                self?.onError?("麦克风启动失败：\(errMsg.isEmpty ? "请检查录音权限" : errMsg)")
             }
         }
     }
 
-    private func stopEngineOnQueue() {
+    private func stopAsyncFromStateQueue() {
         isRunningFlag = false
-        if let engine = audioEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            if engine.isRunning {
-                engine.stop()
-            }
-        }
-        audioEngine = nil
-        converter = nil
         resetVadState()
+        DispatchQueue.global(qos: .userInitiated).async {
+            ot_mic_stop()
+        }
     }
 
     private func resetVadState() {
@@ -167,37 +124,10 @@ final class IosMicSegmenter {
         hpX1 = 0; hpX2 = 0; hpY1 = 0; hpY2 = 0
     }
 
-    private func handleHardwareBuffer(_ buffer: AVAudioPCMBuffer, outFormat: AVAudioFormat) {
+    private func enqueueHardwareSamples16k(_ chunk: [Float]) {
         stateQueue.async { [weak self] in
-            guard let self = self, self.isRunningFlag, let conv = self.converter else { return }
-
-            let ratio = Self.targetSampleRate / buffer.format.sampleRate
-            let outCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
-            guard let convertedBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: max(64, outCapacity)) else {
-                return
-            }
-
-            var provided = false
-            var convErr: NSError?
-            let status = conv.convert(to: convertedBuf, error: &convErr) { _, outStatus in
-                if provided {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                provided = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-
-            guard status != .error, convErr == nil,
-                  let chData = convertedBuf.floatChannelData,
-                  convertedBuf.frameLength > 0 else {
-                return
-            }
-
-            let count = Int(convertedBuf.frameLength)
-            let ptr = chData[0]
-            self.pendingSamples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+            guard let self = self, self.isRunningFlag else { return }
+            self.pendingSamples.append(contentsOf: chunk)
 
             while self.pendingSamples.count >= self.frameSamples && self.isRunningFlag {
                 let frame = Array(self.pendingSamples.prefix(self.frameSamples))
@@ -216,7 +146,7 @@ final class IosMicSegmenter {
             trailingSilenceSamples = 0
             speechActiveSamples = 0
             preRollFilled = 0
-            DispatchQueue.main.async { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.onAudioLevel?(0.0, false)
             }
             return
@@ -272,8 +202,8 @@ final class IosMicSegmenter {
                 }
                 if !continuousMode && forceFlushTurn {
                     forceFlushTurn = false
-                    stopEngineOnQueue()
-                    DispatchQueue.main.async { [weak self] in
+                    stopAsyncFromStateQueue()
+                    Task { @MainActor [weak self] in
                         self?.onAudioLevel?(0.0, false)
                         self?.onSingleTurnFinished?()
                     }
@@ -329,14 +259,14 @@ final class IosMicSegmenter {
                 preRollFilled = 0
 
                 if let seg = readySegment {
-                    DispatchQueue.main.async { [weak self] in
+                    Task { @MainActor [weak self] in
                         self?.onSpeechSegmentReady?(seg)
                     }
                 }
 
                 if !continuousMode {
-                    stopEngineOnQueue()
-                    DispatchQueue.main.async { [weak self] in
+                    stopAsyncFromStateQueue()
+                    Task { @MainActor [weak self] in
                         self?.onAudioLevel?(0.0, false)
                         self?.onSingleTurnFinished?()
                     }
@@ -346,7 +276,7 @@ final class IosMicSegmenter {
         }
 
         let currentInSpeech = inSpeech
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             self?.onAudioLevel?(uiLevel, currentInSpeech)
         }
     }

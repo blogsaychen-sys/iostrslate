@@ -107,6 +107,21 @@ bool ot_tts_synthesize_supertonic(
 
 void ot_free_generated_pcm(OtGeneratedPcm * _Nonnull pcm);
 
+// ==================== 6. 纯 C AudioQueue 16kHz 零异常麦克风采集 (根治 AVAudioEngine installTap 闪退) ====================
+
+typedef void (*ot_mic_pcm_cb)(const float * _Nonnull samples16k, int32_t sampleCount, void * _Nullable userData);
+
+/// 启动硬件级 16000Hz 单声道麦克风采集（纯 C OSStatus 错误码返回，永不抛出 Objective-C NSException 导致闪退）
+bool ot_mic_start(
+    ot_mic_pcm_cb _Nonnull pcmCallback,
+    void * _Nullable userData,
+    char * _Nullable errorBuf,
+    size_t errorBufLen
+);
+
+/// 停止并释放麦克风采集队列
+void ot_mic_stop(void);
+
 #ifdef __cplusplus
 }
 #endif

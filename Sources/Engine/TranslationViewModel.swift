@@ -69,6 +69,7 @@ final class TranslationViewModel: ObservableObject {
     @Published var isManualTranslating: Bool = false
 
     @Published var modelStatus: ModelStatus = ModelStatus()
+    @Published var pcLanAddress: String = "192.168.0.111:8899"
     @Published var isImportingOrDownloading: Bool = false
     @Published var progressFraction: Double = 0.0
     @Published var progressDetailText: String = ""
@@ -544,6 +545,40 @@ final class TranslationViewModel: ObservableObject {
                 self.showToast(msg)
             }
         )
+    }
+
+    func startOrStopPcLanSync() {
+        if isImportingOrDownloading {
+            ModelManager.shared.requestCancelDownload()
+            return
+        }
+        stopSession()
+        isImportingOrDownloading = true
+        progressFraction = 0.02
+        progressDetailText = "正在连接电脑局域网直传服务…"
+
+        ModelManager.shared.syncModelsFromPcLanAsync(
+            preferredHostPort: pcLanAddress,
+            onProgress: { [weak self] text, ratio in
+                guard let self = self else { return }
+                self.progressDetailText = text
+                self.progressFraction = min(1.0, max(0.0, ratio))
+            },
+            onCompleted: { [weak self] _, msg in
+                guard let self = self else { return }
+                self.isImportingOrDownloading = false
+                self.progressDetailText = msg
+                self.refreshModelStatus()
+                self.refreshMemoryStats()
+                self.showToast(msg)
+            }
+        )
+    }
+
+    func openAppSystemSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
     }
 
     func startOrStopOnlineDownload() {

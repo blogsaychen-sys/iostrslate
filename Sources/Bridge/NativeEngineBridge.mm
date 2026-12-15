@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #include "NativeEngineBridge.h"
 
 #include <os/proc.h>
@@ -6,6 +8,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -73,13 +76,21 @@ struct has_flash_attn_bool : std::false_type {};
 template <typename T>
 struct has_flash_attn_bool<T, std::void_t<decltype(std::declval<T>().flash_attn)>> : std::true_type {};
 
+template <typename T, typename = void>
+struct has_op_offload : std::false_type {};
 template <typename T>
-void configure_ctx_flash_attn(T & cparams) {
+struct has_op_offload<T, std::void_t<decltype(std::declval<T>().op_offload)>> : std::true_type {};
+
+template <typename T>
+void configure_ctx_flash_attn(T & cparams, bool enableGpuOffload) {
     if constexpr (has_flash_attn_type<T>::value) {
         // 1 == LLAMA_FLASH_ATTN_TYPE_ENABLED
         cparams.flash_attn_type = static_cast<decltype(cparams.flash_attn_type)>(1);
     } else if constexpr (has_flash_attn_bool<T>::value) {
         cparams.flash_attn = true;
+    }
+    if constexpr (has_op_offload<T>::value) {
+        cparams.op_offload = enableGpuOffload;
     }
 }
 
@@ -802,7 +813,7 @@ extern "C" bool ot_llama_ensure_loaded(
     cparams.n_threads_batch = threads;
     cparams.offload_kqv = useMetal;
     cparams.no_perf = true;
-    configure_ctx_flash_attn(cparams);
+    configure_ctx_flash_attn(cparams, useMetal);
 
     g_llama_ctx = llama_init_from_model(g_llama_model, cparams);
     if (!g_llama_ctx) {
@@ -1004,8 +1015,8 @@ extern "C" bool ot_tts_synthesize_kokoro(
             return false;
         }
 
-        // 若是 310MB FP32 版 Kokoro 且当前 4GB 手机剩余 Jetsam 额度 < 460MB，安全交由 iOS 原生离线女声兜底，绝不强行分配导致闪退
-        uint64_t requiredMinAvail = isFp32Model ? (460ULL * 1024ULL * 1024ULL) : (260ULL * 1024ULL * 1024ULL);
+        // 若是 310MB FP32 版 Kokoro 且当前 4GB 手机剩余 Jetsam 额度 < 720MB，安全交由 iOS 原生离线女声兜底，绝不强行分配导致闪退
+        uint64_t requiredMinAvail = isFp32Model ? (720ULL * 1024ULL * 1024ULL) : (280ULL * 1024ULL * 1024ULL);
         if (ot_is_low_ram_device() && ot_get_available_memory_bytes() < requiredMinAvail) {
             return false;
         }
@@ -1204,4 +1215,185 @@ extern "C" void ot_free_generated_pcm(OtGeneratedPcm * pcm) {
         pcm->samples = nullptr;
         pcm->sampleCount = 0;
     }
+}
+
+// ==================== 6. 纯 C AudioQueue 16kHz 零异常麦克风采集 ====================
+
+namespace {
+
+constexpr int kNumAqBuffers = 3;
+constexpr UInt32 kAqBufferByteSize = 1024; // 512 samples (32ms @ 16000Hz Int16)
+
+std::mutex g_mic_lifecycle_mutex;
+std::atomic<bool> g_mic_running{false};
+AudioQueueRef g_audio_queue = nullptr;
+AudioQueueBufferRef g_audio_buffers[kNumAqBuffers] = {nullptr, nullptr, nullptr};
+ot_mic_pcm_cb g_mic_cb = nullptr;
+void * g_mic_userdata = nullptr;
+
+void audio_queue_input_callback(
+    void * /*inUserData*/,
+    AudioQueueRef inAQ,
+    AudioQueueBufferRef inBuffer,
+    const AudioTimeStamp * /*inStartTime*/,
+    UInt32 inNumberPacketDescriptions,
+    const AudioStreamPacketDescription * /*inPacketDescs*/
+) {
+    if (!g_mic_running.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (inBuffer != nullptr && inBuffer->mAudioData != nullptr && inBuffer->mAudioDataByteSize >= 2) {
+        int32_t sampleCount = static_cast<int32_t>(inBuffer->mAudioDataByteSize / sizeof(int16_t));
+        if (inNumberPacketDescriptions > 0 && static_cast<int32_t>(inNumberPacketDescriptions) < sampleCount) {
+            sampleCount = static_cast<int32_t>(inNumberPacketDescriptions);
+        }
+        const int16_t * pcm16 = static_cast<const int16_t *>(inBuffer->mAudioData);
+
+        float floatBuf[1024];
+        std::vector<float> heapBuf;
+        float * outFloats = floatBuf;
+        if (sampleCount > 1024) {
+            heapBuf.resize(static_cast<size_t>(sampleCount));
+            outFloats = heapBuf.data();
+        }
+        for (int32_t i = 0; i < sampleCount; ++i) {
+            outFloats[i] = static_cast<float>(pcm16[i]) / 32768.0f;
+        }
+
+        ot_mic_pcm_cb cb = g_mic_cb;
+        void * ud = g_mic_userdata;
+        if (cb != nullptr && g_mic_running.load(std::memory_order_relaxed)) {
+            cb(outFloats, sampleCount, ud);
+        }
+    }
+
+    if (g_mic_running.load(std::memory_order_acquire) && inAQ != nullptr && inBuffer != nullptr) {
+        AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, nullptr);
+    }
+}
+
+void stop_mic_locked() {
+    g_mic_running.store(false, std::memory_order_release);
+    AudioQueueRef q = g_audio_queue;
+    g_audio_queue = nullptr;
+    if (q != nullptr) {
+        AudioQueueStop(q, true);
+        AudioQueueDispose(q, true);
+    }
+    for (int i = 0; i < kNumAqBuffers; ++i) {
+        g_audio_buffers[i] = nullptr;
+    }
+    g_mic_cb = nullptr;
+    g_mic_userdata = nullptr;
+}
+
+} // namespace
+
+extern "C" bool ot_mic_start(
+    ot_mic_pcm_cb pcmCallback,
+    void * userData,
+    char * errorBuf,
+    size_t errorBufLen
+) {
+    if (!pcmCallback) {
+        set_err(errorBuf, errorBufLen, "无效的麦克风回调指针");
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_mic_lifecycle_mutex);
+    stop_mic_locked();
+
+    // 使用 Objective-C @try/@catch 保护 AVAudioSession 配置，彻底杜绝任何 NSException 导致进程闪退
+    bool sessionOk = false;
+    std::string sessionErrStr;
+    @try {
+        AVAudioSession * session = [AVAudioSession sharedInstance];
+        NSError * nsErr = nil;
+        [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                        mode:AVAudioSessionModeDefault
+                     options:(AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth)
+                       error:&nsErr];
+        if (nsErr != nil) {
+            // 降级兜底：尝试无附加蓝牙参数配置
+            nsErr = nil;
+            [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                     withOptions:AVAudioSessionCategoryOptionDefaultToSpeaker
+                           error:&nsErr];
+        }
+        [session setPreferredIOBufferDuration:0.032 error:nil];
+        BOOL activeOk = [session setActive:YES error:&nsErr];
+        if (!activeOk && nsErr != nil) {
+            sessionErrStr = nsErr.localizedDescription.UTF8String ?: "激活音频会话失败";
+        } else {
+            sessionOk = true;
+        }
+    } @catch (NSException * exception) {
+        sessionErrStr = exception.reason.UTF8String ?: "音频会话异常";
+        sessionOk = false;
+    }
+
+    if (!sessionOk) {
+        set_err(errorBuf, errorBufLen, sessionErrStr.c_str());
+        return false;
+    }
+
+    AudioStreamBasicDescription fmt;
+    std::memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = 16000.0;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    fmt.mFramesPerPacket = 1;
+    fmt.mChannelsPerFrame = 1;
+    fmt.mBitsPerChannel = 16;
+    fmt.mBytesPerFrame = 2;
+    fmt.mBytesPerPacket = 2;
+
+    AudioQueueRef queue = nullptr;
+    OSStatus status = AudioQueueNewInput(
+        &fmt,
+        audio_queue_input_callback,
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+        &queue
+    );
+    if (status != noErr || queue == nullptr) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "创建 16kHz 硬件录音队列失败 (OSStatus=%d)", static_cast<int>(status));
+        set_err(errorBuf, errorBufLen, msg);
+        return false;
+    }
+
+    for (int i = 0; i < kNumAqBuffers; ++i) {
+        status = AudioQueueAllocateBuffer(queue, kAqBufferByteSize, &g_audio_buffers[i]);
+        if (status != noErr || g_audio_buffers[i] == nullptr) {
+            AudioQueueDispose(queue, true);
+            set_err(errorBuf, errorBufLen, "分配音频采集缓冲区失败");
+            return false;
+        }
+        AudioQueueEnqueueBuffer(queue, g_audio_buffers[i], 0, nullptr);
+    }
+
+    g_mic_cb = pcmCallback;
+    g_mic_userdata = userData;
+    g_audio_queue = queue;
+    g_mic_running.store(true, std::memory_order_release);
+
+    status = AudioQueueStart(queue, nullptr);
+    if (status != noErr) {
+        stop_mic_locked();
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "启动麦克风录音硬件失败 (OSStatus=%d)", static_cast<int>(status));
+        set_err(errorBuf, errorBufLen, msg);
+        return false;
+    }
+
+    return true;
+}
+
+extern "C" void ot_mic_stop(void) {
+    std::lock_guard<std::mutex> lock(g_mic_lifecycle_mutex);
+    stop_mic_locked();
 }

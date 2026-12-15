@@ -18,6 +18,7 @@ settings:
     SWIFT_VERSION: "5.9"
     CLANG_CXX_LANGUAGE_STANDARD: "c++17"
     CLANG_CXX_LIBRARY: "libc++"
+    GCC_ENABLE_OBJC_EXCEPTIONS: YES
     IPHONEOS_DEPLOYMENT_TARGET: "16.4"
 
 targets:
@@ -28,6 +29,7 @@ targets:
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
+      - path: Resources/LaunchScreen.storyboard
       - path: Resources/builtin_support.zip
         buildPhase: resources
         type: file

@@ -194,7 +194,7 @@ final class OfflineTtsPlayerService: NSObject, AVAudioPlayerDelegate, AVSpeechSy
     private func configurePlaybackAudioSessionIfNeeded() {
         let session = AVAudioSession.sharedInstance()
         if session.category != .playAndRecord {
-            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
             try? session.setActive(true)
         }
     }

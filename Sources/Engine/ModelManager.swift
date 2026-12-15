@@ -325,7 +325,181 @@ final class ModelManager {
         }
     }
 
-    /// App 内一键从 hf-mirror.com 高速镜像断点续传下载全套 int8 移动端优化模型（专为 4GB iPhone 省内存配齐 int8 版本）
+    /// 从当前连接的 Windows 电脑本地服务 (8899 端口) 极速流式拉取现成模型包并自动解压（零外网流量）
+    func syncModelsFromPcLanAsync(
+        preferredHostPort: String,
+        onProgress: @escaping (String, Double) -> Void,
+        onCompleted: @escaping (Bool, String) -> Void
+    ) {
+        lock.lock()
+        if isBusyFlag {
+            lock.unlock()
+            return
+        }
+        isBusyFlag = true
+        cancelDownloadFlag = false
+        lock.unlock()
+
+        let cleanedInput = preferredHostPort
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "http://", with: "")
+            .replacingOccurrences(of: "https://", with: "")
+            .components(separatedBy: "/").first ?? "192.168.0.111:8899"
+
+        var candidateHosts: [String] = []
+        if !cleanedInput.isEmpty {
+            candidateHosts.append(cleanedInput.contains(":") ? cleanedInput : "\(cleanedInput):8899")
+        }
+        for fallback in ["192.168.0.111:8899", "172.20.10.13:8899"] where !candidateHosts.contains(fallback) {
+            candidateHosts.append(fallback)
+        }
+
+        let tempZipURL = documentsURL.appendingPathComponent("OfflineTranslatorModels.zip")
+        let targetDir = primaryModelsURL.path
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var shouldResetBusy = true
+            defer {
+                if shouldResetBusy {
+                    self.lock.lock()
+                    self.isBusyFlag = false
+                    self.lock.unlock()
+                }
+            }
+
+            // 依次尝试候选电脑局域网/USB 地址
+            var chosenSpec: RemoteFileSpec? = nil
+            var lastProbeError: Error? = nil
+
+            for host in candidateHosts {
+                if self.isCancelled() { break }
+                let testUrlStr = "http://\(host)/OfflineTranslatorModels.zip"
+                guard let u = URL(string: testUrlStr) else { continue }
+                DispatchQueue.main.async {
+                    onProgress("正在连接电脑 \(host) …", 0.01)
+                }
+                var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.5)
+                req.httpMethod = "HEAD"
+                let sema = DispatchSemaphore(value: 0)
+                var headOk = false
+                let task = URLSession.shared.dataTask(with: req) { _, resp, err in
+                    if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                        headOk = true
+                    } else if let err = err {
+                        lastProbeError = err
+                    }
+                    sema.signal()
+                }
+                task.resume()
+                sema.wait()
+                if headOk {
+                    chosenSpec = RemoteFileSpec(relativePath: "OfflineTranslatorModels.zip", url: testUrlStr, minValidSize: 900_000_000)
+                    break
+                }
+            }
+
+            guard let spec = chosenSpec else {
+                let friendly = Self.formatFriendlyNetworkError(
+                    lastProbeError,
+                    isLanPc: true,
+                    hostHint: candidateHosts.first ?? "192.168.0.111:8899"
+                )
+                DispatchQueue.main.async {
+                    onCompleted(false, friendly)
+                }
+                return
+            }
+
+            do {
+                try self.downloadFileWithResume(
+                    spec: spec,
+                    targetURL: tempZipURL,
+                    fileIndex: 1,
+                    totalFiles: 1,
+                    onProgress: { _, _, _, downloaded, totalBytes, speedMB in
+                        let ratio = totalBytes > 0 ? (Double(downloaded) / Double(totalBytes)) * 0.85 : 0.4
+                        let dlMB = Double(downloaded) / (1024.0 * 1024.0)
+                        let totMB = totalBytes > 0 ? Double(totalBytes) / (1024.0 * 1024.0) : dlMB
+                        let spd = speedMB > 0.05 ? String(format: " · %.1f MB/s", speedMB) : ""
+                        let txt = String(format: "正在从电脑高速拉取模型: %.0f / %.0f MB%@", dlMB, totMB, spd)
+                        onProgress(txt, ratio)
+                    }
+                )
+            } catch {
+                if self.isCancelled() {
+                    DispatchQueue.main.async {
+                        onCompleted(false, "已暂停从电脑拉取（下次点击自动续传）")
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        onCompleted(false, Self.formatFriendlyNetworkError(error, isLanPc: true, hostHint: candidateHosts.first ?? ""))
+                    }
+                }
+                return
+            }
+
+            if self.isCancelled() {
+                DispatchQueue.main.async {
+                    onCompleted(false, "已暂停")
+                }
+                return
+            }
+
+            // 下载成功，无缝衔接 64KB C++ 流式解压
+            ot_release_all_engines()
+            let box = ZipCallbackBox { cur, total, shortName in
+                let ratio = 0.85 + (total > 0 ? (Double(cur) / Double(total)) * 0.15 : 0.1)
+                DispatchQueue.main.async {
+                    onProgress("正在省内存解压 (\(cur)/\(total)): \(shortName)", ratio)
+                }
+            }
+            let rawBox = Unmanaged.passUnretained(box).toOpaque()
+            let cCallback: ot_zip_progress_cb = { cur, total, namePtr, userData in
+                guard let userData = userData else { return }
+                let cbBox = Unmanaged<ZipCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                let entryName = String(cString: namePtr)
+                let shortName = (entryName as NSString).lastPathComponent
+                cbBox.onProgress(Int(cur), Int(total), shortName)
+            }
+
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = ot_extract_zip_streaming(tempZipURL.path, targetDir, cCallback, rawBox, &errBuf, errBuf.count)
+            if ok {
+                try? FileManager.default.removeItem(at: tempZipURL)
+                self.ensureBuiltInSupportExtracted()
+                let st = self.inspectModels()
+                shouldResetBusy = true
+                DispatchQueue.main.async {
+                    if st.isCoreReady {
+                        onCompleted(true, "✅ 电脑模型已极速同步并解压完成！现在可拔掉数据线、开启飞行模式永久离线使用。")
+                    } else {
+                        onCompleted(false, "解压完成，但部分模型未检测到，请点击刷新状态。")
+                    }
+                }
+            } else {
+                let errMsg = String(cString: errBuf)
+                DispatchQueue.main.async {
+                    onCompleted(false, "解压失败：\(errMsg)")
+                }
+            }
+        }
+    }
+
+    static func formatFriendlyNetworkError(_ error: Error?, isLanPc: Bool, hostHint: String = "") -> String {
+        guard let nsErr = error as NSError? else {
+            return isLanPc
+                ? "未能连上电脑 (\(hostHint))，请确认手机与电脑在同一 Wi-Fi，且电脑防火墙已放行。"
+                : "网络连接中断，请检查网络后重试。"
+        }
+        // -1009 == NSURLErrorNotConnectedToInternet (国行 iPhone 应用无线局域网权限被系统关闭时的典型报错)
+        if nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.localizedDescription.lowercased().contains("offline") {
+            return "⚠️ 国行 iPhone 尚未允许本应用联网！请点击下方「⚙ 去系统设置开启联网权限」（或进入 iPhone 设置 → 无线局域网 → 使用无线局域网与蜂窝网络的 App → 离线同传），勾选「无线局域网与蜂窝网络」后再点下载。"
+        }
+        if isLanPc {
+            return "连接电脑 (\(hostHint)) 超时：请确认手机连着家里同一 Wi-Fi（或直接点击下方「方式 B：Wi-Fi 一键高速下载」免电脑独立下载）。"
+        }
+        return "下载中断：\(nsErr.localizedDescription)（再次点击可从断点自动续传）"
+    }
     func startDownloadAllModelsAsync(
         onProgress: @escaping (Int, Int, String, Int64, Int64, Double) -> Void,
         onCompleted: @escaping (Bool, String) -> Void
@@ -384,7 +558,7 @@ final class ModelManager {
                         }
                     } else {
                         DispatchQueue.main.async {
-                            onCompleted(false, "下载中断：\(error.localizedDescription)（再次点击可自动续传）")
+                            onCompleted(false, Self.formatFriendlyNetworkError(error, isLanPc: false))
                         }
                     }
                     return
@@ -416,7 +590,7 @@ final class ModelManager {
         onProgress: @escaping (Int, Int, String, Int64, Int64, Double) -> Void
     ) throws {
         var lastError: Error?
-        for attempt in 1...3 {
+        for attempt in 1...5 {
             if isCancelled() { return }
             do {
                 try downloadSingleAttempt(
@@ -429,8 +603,11 @@ final class ModelManager {
                 return
             } catch {
                 lastError = error
-                if attempt < 3 && !isCancelled() {
-                    Thread.sleep(forTimeInterval: Double(attempt) * 1.2)
+                let code = (error as NSError).code
+                // 国行 iPhone 首次弹出「允许使用无线局域网？」时首包会报 -1009，留出 2.5s x 4 次等待用户点击“允许”
+                let waitSec = (code == NSURLErrorNotConnectedToInternet) ? 2.5 : (Double(attempt) * 1.2)
+                if attempt < 5 && !isCancelled() {
+                    Thread.sleep(forTimeInterval: waitSec)
                 }
             }
         }
